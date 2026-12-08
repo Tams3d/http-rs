@@ -45,7 +45,7 @@ fn handle_connection(mut stream: TcpStream) -> Result<()> {
 
     match (method, path) {
         (Some("GET"), Some("/")) => {
-            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
+            send_response(&mut stream, "")?;
         }
 
         (Some("GET"), Some("/user-agent")) => {
@@ -59,10 +59,9 @@ fn handle_connection(mut stream: TcpStream) -> Result<()> {
         }
 
         _ => {
-            stream.write_all(b"HTTP/1.1 404 NOT FOUND\r\n\r\n")?;
+            stream.write_all(b"HTTP/1.1 404 NOT FOUND\r\nContent-Length: 0\r\n\r\n")?;
         }
     }
-
     Ok(())
 }
 fn send_response(stream: &mut TcpStream, message: &str) -> Result<()> {
