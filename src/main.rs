@@ -2,7 +2,23 @@ use anyhow::Result;
 use log::{debug, error};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+
+fn send_response(stream: &mut TcpStream, message: &str) -> Result<()> {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {}",
+        message.len(),
+        message
+    );
+
+    stream.write_all(response.as_bytes())?;
+
+    Ok(())
+}
 
 fn main() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:4221").expect("Port not free");
@@ -68,34 +84,13 @@ fn main() -> Result<()> {
                     (Some("GET"), Some("/user-agent")) => {
                         let message = headers.get("user-agent").map_or("", String::as_str);
 
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\n\
-                             Content-Type: text/plain\r\n\
-                             Content-Length: {}\r\n\
-                             \r\n\
-                             {}",
-                            message.len(),
-                            message
-                        );
-
-                        stream.write_all(response.as_bytes())?;
+                        send_response(&mut stream, message)?;
                     }
 
                     // GET /echo/abc
                     (Some("GET"), Some(path)) if path.starts_with("/echo/") => {
                         let message = &path["/echo/".len()..];
-
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\n\
-                             Content-Type: text/plain\r\n\
-                             Content-Length: {}\r\n\
-                             \r\n\
-                             {}",
-                            message.len(),
-                            message
-                        );
-
-                        stream.write_all(response.as_bytes())?;
+                        send_response(&mut stream, message)?;
                     }
 
                     // 404 for any unmatched methods and paths
