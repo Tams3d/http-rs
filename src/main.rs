@@ -21,6 +21,8 @@ fn send_response(stream: &mut TcpStream, message: &str) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    env_logger::init();
+    
     let listener = TcpListener::bind("127.0.0.1:4221").expect("Port not free");
 
     for stream in listener.incoming() {
