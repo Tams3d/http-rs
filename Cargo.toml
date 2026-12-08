@@ -1,0 +1,9 @@
+[package]
+name = "http-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+log = "0.4.35"
