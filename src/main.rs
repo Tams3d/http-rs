@@ -2,7 +2,7 @@ use anyhow::Result;
 use log::{debug, error};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, PathBuf};
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use std::sync::Arc;
 fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<()> {
     let mut reader = BufReader::new(&stream);
 
+    // Request Line
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
 
@@ -26,13 +27,14 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
     let path = parts.next();
     let version = parts.next();
 
+    // Headers
     let mut headers: HashMap<String, String> = HashMap::new();
 
     loop {
         let mut line = String::new();
         let bytes_read = reader.read_line(&mut line)?;
 
-        if bytes_read == 0 || line == "\r\n" {
+        if bytes_read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
 
@@ -41,32 +43,56 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
         }
     }
 
+    let content_length = match headers
+        .get("content-length")
+        .map(|value| value.parse::<usize>())
+    {
+        Some(Ok(length)) => length,
+
+        Some(Err(_)) => {
+            stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+            return Ok(());
+        }
+
+        None => 0,
+    };
+
+    let mut request_body = vec![0u8; content_length];
+    reader.read_exact(&mut request_body)?;
+
     debug!("Method: {:?}", method);
     debug!("Path: {:?}", path);
     debug!("Version: {:?}", version);
-    debug!("Headers: {:?}", headers);
+    debug!("Headers: {:#?}", headers);
+    debug!("Request body: {:?}", request_body);
     debug!("File path: {:?}", file_path);
 
     match (method, path) {
+        // GET /
         (Some("GET"), Some("/")) => {
             send_response(&mut stream, "")?;
         }
 
+        // GET /user-agent
         (Some("GET"), Some("/user-agent")) => {
             let message = headers.get("user-agent").map_or("", String::as_str);
+
             send_response(&mut stream, message)?;
         }
 
+        // GET /echo/{message}
         (Some("GET"), Some(path)) if path.starts_with("/echo/") => {
             let message = &path["/echo/".len()..];
+
             send_response(&mut stream, message)?;
         }
 
+        // GET /files/{filename}
         (Some("GET"), Some(path)) if path.starts_with("/files/") => {
             let file_name = &path["/files/".len()..];
             let file_name = PathBuf::from(file_name);
 
-            // Allow only single file name
+            // Allow only a single file name
             // Invalid file paths:
             // folder/file.txt
             // ../file.txt
@@ -74,8 +100,11 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
             // /absolute/path/file.txt
             // .
             // ..
-            if file_name.components().count() != 1
-                || !matches!(file_name.components().next(), Some(Component::Normal(_)))
+
+            let mut components = file_name.components();
+
+            if !matches!(components.next(), Some(Component::Normal(_)))
+                || components.next().is_some()
             {
                 stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
                 return Ok(());
@@ -125,6 +154,29 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
             }
         }
 
+        // POST /files/{filename}
+        (Some("POST"), Some(path)) if path.starts_with("/files/") => {
+            let file_name = &path["/files/".len()..];
+            let file_name = PathBuf::from(file_name);
+
+            // Allow only a single file name
+            let mut components = file_name.components();
+
+            if !matches!(components.next(), Some(Component::Normal(_)))
+                || components.next().is_some()
+            {
+                stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+                return Ok(());
+            }
+
+            let requested_file = file_path.join(file_name);
+
+            fs::write(requested_file, request_body)?;
+
+            stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")?;
+        }
+
+        // Not Found
         _ => {
             stream.write_all(b"HTTP/1.1 404 NOT FOUND\r\nContent-Length: 0\r\n\r\n")?;
         }
@@ -155,7 +207,11 @@ fn main() -> Result<()> {
     let file_path = std::env::args().nth(1).unwrap_or(".".to_string());
     let file_path = Arc::new(PathBuf::from(file_path));
 
+    // TCP Listener
     let listener = TcpListener::bind("127.0.0.1:4221")?;
+
+    debug!("Listening on 127.0.0.1:4221");
+    debug!("Serving files from: {:?}", file_path);
 
     for stream in listener.incoming() {
         match stream {
