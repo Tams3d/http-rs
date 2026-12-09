@@ -1,6 +1,5 @@
 use anyhow::Result;
 use log::{debug, error};
-use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -26,9 +25,13 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
     let method = parts.next();
     let path = parts.next();
     let version = parts.next();
+    if method.is_none() || path.is_none() || version != Some("HTTP/1.1") || parts.next().is_some() {
+        stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+        return Ok(());
+    }
 
     // Headers
-    let mut headers: HashMap<String, String> = HashMap::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
 
     loop {
         let mut line = String::new();
@@ -38,24 +41,43 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
             break;
         }
 
-        if let Some((header, value)) = line.split_once(':') {
-            headers.insert(header.trim().to_ascii_lowercase(), value.trim().to_string());
-        }
-    }
+        let Some((header, value)) = line.split_once(':') else {
+            stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+            return Ok(());
+        };
 
-    let content_length = match headers
-        .get("content-length")
-        .map(|value| value.parse::<usize>())
-    {
-        Some(Ok(length)) => length,
+        let header = header.trim();
 
-        Some(Err(_)) => {
+        if header.is_empty() {
             stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
             return Ok(());
         }
 
+        headers.push((header.to_ascii_lowercase(), value.trim().to_string()));
+    }
+
+    let mut content_lengths = headers
+        .iter()
+        .filter(|(header, _)| header == "content-length");
+
+    const MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
+
+    let content_length = match content_lengths.next() {
+        Some((_, value)) => match value.parse::<usize>() {
+            Ok(length) if content_lengths.next().is_none() => length,
+            _ => {
+                stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+                return Ok(());
+            }
+        },
+
         None => 0,
     };
+
+    if content_length > MAX_BODY_SIZE {
+        stream.write_all(b"HTTP/1.1 413 CONTENT TOO LARGE\r\nContent-Length: 0\r\n\r\n")?;
+        return Ok(());
+    }
 
     let mut request_body = vec![0u8; content_length];
     reader.read_exact(&mut request_body)?;
@@ -64,7 +86,7 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
     debug!("Path: {:?}", path);
     debug!("Version: {:?}", version);
     debug!("Headers: {:#?}", headers);
-    debug!("Request body: {:?}", request_body);
+    debug!("Request body size: {} bytes", request_body.len());
     debug!("File path: {:?}", file_path);
 
     match (method, path) {
@@ -75,7 +97,10 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
 
         // GET /user-agent
         (Some("GET"), Some("/user-agent")) => {
-            let message = headers.get("user-agent").map_or("", String::as_str);
+            let message = headers
+                .iter()
+                .find(|(header, _)| header == "user-agent")
+                .map_or("", |(_, value)| value.as_str());
 
             send_response(&mut stream, message)?;
         }
@@ -137,9 +162,9 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
                         )
                         .as_bytes(),
                     )?;
+                    let mut file = file;
 
-                    let mut file_reader = BufReader::new(file);
-                    std::io::copy(&mut file_reader, &mut stream)?;
+                    std::io::copy(&mut file, &mut stream)?;
                 }
 
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
