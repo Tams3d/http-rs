@@ -1,4 +1,6 @@
 use anyhow::Result;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use log::{debug, error};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -89,10 +91,15 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
     debug!("Request body size: {} bytes", request_body.len());
     debug!("File path: {:?}", file_path);
 
+    let compression = headers
+        .iter()
+        .find(|(header, _)| header == "accept-encoding")
+        .map(|(_, value)| value.as_str());
+
     match (method, path) {
         // GET /
         (Some("GET"), Some("/")) => {
-            send_response(&mut stream, "")?;
+            send_response(&mut stream, "", compression)?;
         }
 
         // GET /user-agent
@@ -102,14 +109,14 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
                 .find(|(header, _)| header == "user-agent")
                 .map_or("", |(_, value)| value.as_str());
 
-            send_response(&mut stream, message)?;
+            send_response(&mut stream, message, compression)?;
         }
 
         // GET /echo/{message}
         (Some("GET"), Some(path)) if path.starts_with("/echo/") => {
             let message = &path["/echo/".len()..];
 
-            send_response(&mut stream, message)?;
+            send_response(&mut stream, message, compression)?;
         }
 
         // GET /files/{filename}
@@ -210,22 +217,36 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
     Ok(())
 }
 
-fn send_response(stream: &mut TcpStream, message: &str) -> Result<()> {
-    let response = format!(
+fn send_response(stream: &mut TcpStream, message: &str, compression: Option<&str>) -> Result<()> {
+    let (body, encoding) = match compression {
+        Some("gzip") => {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+
+            encoder.write_all(message.as_bytes())?;
+
+            (encoder.finish()?, Some("gzip"))
+        }
+        _ => (message.as_bytes().to_vec(), None),
+    };
+
+    let mut response = format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/plain\r\n\
-         Content-Length: {}\r\n\
-         \r\n\
-         {}",
-        message.len(),
-        message
+         Content-Length: {}\r\n",
+        body.len()
     );
 
+    if let Some(encoding) = encoding {
+        response.push_str(&format!("Content-Encoding: {}\r\n", encoding));
+    }
+
+    response.push_str("\r\n");
+
     stream.write_all(response.as_bytes())?;
+    stream.write_all(&body)?;
 
     Ok(())
 }
-
 fn main() -> Result<()> {
     env_logger::init();
 
