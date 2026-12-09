@@ -4,9 +4,76 @@ use flate2::write::GzEncoder;
 use log::{debug, error};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Component, PathBuf};
 use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+enum StatusCode {
+    Ok,
+    Created,
+    BadRequest,
+    Forbidden,
+    NotFound,
+    ContentTooLarge,
+}
+
+impl StatusCode {
+    fn code(&self) -> u16 {
+        match self {
+            StatusCode::Ok => 200,
+            StatusCode::Created => 201,
+            StatusCode::BadRequest => 400,
+            StatusCode::Forbidden => 403,
+            StatusCode::NotFound => 404,
+            StatusCode::ContentTooLarge => 413,
+        }
+    }
+
+    fn reason(&self) -> &'static str {
+        match self {
+            StatusCode::Ok => "OK",
+            StatusCode::Created => "Created",
+            StatusCode::BadRequest => "Bad Request",
+            StatusCode::Forbidden => "Forbidden",
+            StatusCode::NotFound => "Not Found",
+            StatusCode::ContentTooLarge => "Content Too Large",
+        }
+    }
+}
+
+fn write_response_headers(
+    stream: &mut TcpStream,
+    status: StatusCode,
+    content_type: &str,
+    content_length: u64,
+    encoding: Option<&str>,
+    close_connection: bool,
+) -> Result<()> {
+    let mut response = format!(
+        "HTTP/1.1 {} {}\r\n\
+         Content-Type: {}\r\n\
+         Content-Length: {}\r\n",
+        status.code(),
+        status.reason(),
+        content_type,
+        content_length
+    );
+
+    if let Some(encoding) = encoding {
+        response.push_str(&format!("Content-Encoding: {}\r\n", encoding));
+    }
+
+    if close_connection {
+        response.push_str("Connection: close\r\n");
+    }
+
+    response.push_str("\r\n");
+
+    stream.write_all(response.as_bytes())?;
+
+    Ok(())
+}
 
 fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<()> {
     let mut reader = BufReader::new(&stream);
@@ -27,8 +94,9 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
     let method = parts.next();
     let path = parts.next();
     let version = parts.next();
+
     if method.is_none() || path.is_none() || version != Some("HTTP/1.1") || parts.next().is_some() {
-        stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+        send_empty_response(&mut stream, StatusCode::BadRequest, false)?;
         return Ok(());
     }
 
@@ -44,20 +112,21 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
         }
 
         let Some((header, value)) = line.split_once(':') else {
-            stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+            send_empty_response(&mut stream, StatusCode::BadRequest, false)?;
             return Ok(());
         };
 
         let header = header.trim();
 
         if header.is_empty() {
-            stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+            send_empty_response(&mut stream, StatusCode::BadRequest, false)?;
             return Ok(());
         }
 
         headers.push((header.to_ascii_lowercase(), value.trim().to_string()));
     }
 
+    // Content-Length
     let mut content_lengths = headers
         .iter()
         .filter(|(header, _)| header == "content-length");
@@ -68,7 +137,7 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
         Some((_, value)) => match value.parse::<usize>() {
             Ok(length) if content_lengths.next().is_none() => length,
             _ => {
-                stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+                send_empty_response(&mut stream, StatusCode::BadRequest, false)?;
                 return Ok(());
             }
         },
@@ -77,7 +146,7 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
     };
 
     if content_length > MAX_BODY_SIZE {
-        stream.write_all(b"HTTP/1.1 413 CONTENT TOO LARGE\r\nContent-Length: 0\r\n\r\n")?;
+        send_empty_response(&mut stream, StatusCode::ContentTooLarge, false)?;
         return Ok(());
     }
 
@@ -91,15 +160,42 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
     debug!("Request body size: {} bytes", request_body.len());
     debug!("File path: {:?}", file_path);
 
+    // Compression
     let compression = headers
         .iter()
         .find(|(header, _)| header == "accept-encoding")
-        .map(|(_, value)| value.as_str());
+        .and_then(|(_, value)| {
+            value.split(',').find_map(|encoding| {
+                let encoding = encoding.trim();
+
+                if encoding.eq_ignore_ascii_case("gzip") {
+                    Some("gzip")
+                } else {
+                    None
+                }
+            })
+        });
+
+    // Connection
+    let close_connection = headers
+        .iter()
+        .find(|(header, _)| header == "connection")
+        .is_some_and(|(_, value)| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        });
 
     match (method, path) {
         // GET /
         (Some("GET"), Some("/")) => {
-            send_response(&mut stream, "", compression)?;
+            send_response(
+                &mut stream,
+                StatusCode::Ok,
+                "",
+                compression,
+                close_connection,
+            )?;
         }
 
         // GET /user-agent
@@ -109,14 +205,26 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
                 .find(|(header, _)| header == "user-agent")
                 .map_or("", |(_, value)| value.as_str());
 
-            send_response(&mut stream, message, compression)?;
+            send_response(
+                &mut stream,
+                StatusCode::Ok,
+                message,
+                compression,
+                close_connection,
+            )?;
         }
 
         // GET /echo/{message}
         (Some("GET"), Some(path)) if path.starts_with("/echo/") => {
             let message = &path["/echo/".len()..];
 
-            send_response(&mut stream, message, compression)?;
+            send_response(
+                &mut stream,
+                StatusCode::Ok,
+                message,
+                compression,
+                close_connection,
+            )?;
         }
 
         // GET /files/{filename}
@@ -138,7 +246,7 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
             if !matches!(components.next(), Some(Component::Normal(_)))
                 || components.next().is_some()
             {
-                stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+                send_empty_response(&mut stream, StatusCode::BadRequest, close_connection)?;
                 return Ok(());
             }
 
@@ -148,38 +256,35 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
             let requested_file = file_path.join(file_name);
 
             match fs::File::open(&requested_file) {
-                Ok(file) => {
+                Ok(mut file) => {
                     let metadata = file.metadata()?;
 
                     // Not a regular file (maybe a directory)
                     if !metadata.is_file() {
-                        stream.write_all(b"HTTP/1.1 404 NOT FOUND\r\nContent-Length: 0\r\n\r\n")?;
+                        send_empty_response(&mut stream, StatusCode::NotFound, close_connection)?;
                         return Ok(());
                     }
 
                     let file_size = metadata.len();
 
-                    stream.write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\n\
-                             Content-Type: application/octet-stream\r\n\
-                             Content-Length: {}\r\n\
-                             \r\n",
-                            file_size
-                        )
-                        .as_bytes(),
+                    write_response_headers(
+                        &mut stream,
+                        StatusCode::Ok,
+                        "application/octet-stream",
+                        file_size,
+                        None,
+                        close_connection,
                     )?;
-                    let mut file = file;
 
                     std::io::copy(&mut file, &mut stream)?;
                 }
 
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    stream.write_all(b"HTTP/1.1 404 NOT FOUND\r\nContent-Length: 0\r\n\r\n")?;
+                    send_empty_response(&mut stream, StatusCode::NotFound, close_connection)?;
                 }
 
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    stream.write_all(b"HTTP/1.1 403 FORBIDDEN\r\nContent-Length: 0\r\n\r\n")?;
+                    send_empty_response(&mut stream, StatusCode::Forbidden, close_connection)?;
                 }
 
                 Err(e) => return Err(e.into()),
@@ -197,7 +302,7 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
             if !matches!(components.next(), Some(Component::Normal(_)))
                 || components.next().is_some()
             {
-                stream.write_all(b"HTTP/1.1 400 BAD REQUEST\r\nContent-Length: 0\r\n\r\n")?;
+                send_empty_response(&mut stream, StatusCode::BadRequest, close_connection)?;
                 return Ok(());
             }
 
@@ -205,19 +310,29 @@ fn handle_connection(mut stream: TcpStream, file_path: Arc<PathBuf>) -> Result<(
 
             fs::write(requested_file, request_body)?;
 
-            stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")?;
+            send_empty_response(&mut stream, StatusCode::Created, close_connection)?;
         }
 
         // Not Found
         _ => {
-            stream.write_all(b"HTTP/1.1 404 NOT FOUND\r\nContent-Length: 0\r\n\r\n")?;
+            send_empty_response(&mut stream, StatusCode::NotFound, close_connection)?;
         }
+    }
+
+    if close_connection {
+        stream.shutdown(Shutdown::Both)?;
     }
 
     Ok(())
 }
 
-fn send_response(stream: &mut TcpStream, message: &str, compression: Option<&str>) -> Result<()> {
+fn send_response(
+    stream: &mut TcpStream,
+    status: StatusCode,
+    message: &str,
+    compression: Option<&str>,
+    close_connection: bool,
+) -> Result<()> {
     let (body, encoding) = match compression {
         Some("gzip") => {
             let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -229,24 +344,30 @@ fn send_response(stream: &mut TcpStream, message: &str, compression: Option<&str
         _ => (message.as_bytes().to_vec(), None),
     };
 
-    let mut response = format!(
-        "HTTP/1.1 200 OK\r\n\
-         Content-Type: text/plain\r\n\
-         Content-Length: {}\r\n",
-        body.len()
-    );
+    write_response_headers(
+        stream,
+        status,
+        "text/plain",
+        body.len() as u64,
+        encoding,
+        close_connection,
+    )?;
 
-    if let Some(encoding) = encoding {
-        response.push_str(&format!("Content-Encoding: {}\r\n", encoding));
-    }
-
-    response.push_str("\r\n");
-
-    stream.write_all(response.as_bytes())?;
     stream.write_all(&body)?;
 
     Ok(())
 }
+
+fn send_empty_response(
+    stream: &mut TcpStream,
+    status: StatusCode,
+    close_connection: bool,
+) -> Result<()> {
+    write_response_headers(stream, status, "text/plain", 0, None, close_connection)?;
+
+    Ok(())
+}
+
 fn main() -> Result<()> {
     env_logger::init();
 
